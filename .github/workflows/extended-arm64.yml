@@ -1,0 +1,152 @@
+name: Extended ARM64 engine
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      ABIS: arm64-v8a
+      UPSTREAM_SHA: ba0ca5e71bdfc5664311aeb0df11a9e70f7c53c2
+    steps:
+      - name: Checkout engine build tools
+        uses: actions/checkout@v4
+        with:
+          path: engine-tools
+          persist-credentials: false
+      - name: Checkout pinned upstream
+        uses: actions/checkout@v4
+        with:
+          repository: hussain-najeb/youtubedl-android-next
+          ref: ba0ca5e71bdfc5664311aeb0df11a9e70f7c53c2
+          path: upstream
+          persist-credentials: false
+      - name: Prepare runner
+        shell: bash
+        run: |
+          mkdir -p evidence
+          echo "$UPSTREAM_SHA" > evidence/upstream-sha.txt
+          git -C upstream rev-parse HEAD >> evidence/upstream-sha.txt
+          df -h > evidence/disk-before.txt
+          sudo apt-get update
+          sudo apt-get install -y git python3 python3-pip python3-venv cmake ninja-build build-essential binutils curl coreutils dpkg-dev patchelf meson nasm file zip unzip tar xz-utils pkg-config autoconf automake libtool gettext perl jq patch lld
+          sudo mkdir -p /data/data/com.termux/files/usr
+          sudo chown -R "$(id -un):$(id -gn)" /data/data/com.termux
+          dpkg-query -W > evidence/host-packages.txt
+          git -C upstream archive --format=tar.gz -o "$GITHUB_WORKSPACE/evidence/upstream-source.tar.gz" HEAD build-scripts
+      - name: Setup pinned toolchain
+        shell: bash
+        run: |
+          cd upstream/build-scripts/dl-scripts
+          bash 00-setup-toolchains.sh 2>&1 | tee "$GITHUB_WORKSPACE/evidence/setup.log"
+      - name: Apply extension to the pinned FFmpeg stage
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("upstream/build-scripts/dl-scripts/60-build-ffmpeg.sh")
+          s = p.read_text()
+          assert s.count('MAKER_ABIS=') == 1
+          s = s.replace('MAKER_ABIS=', 'bash "$GITHUB_WORKSPACE/engine-tools/scripts/extend-maker.sh" "$FFMPEG_MAKER_DIR"\n\nMAKER_ABIS=')
+          assert s.count('--enable-libx265\n') == 1
+          s = s.replace('--enable-libx265\n', '--enable-libx265\n    --enable-libzimg\n')
+          p.write_text(s)
+          PY
+          git -C upstream diff --binary HEAD > evidence/upstream-stage2.patch
+          git -C engine-tools archive --format=tar.gz -o "$GITHUB_WORKSPACE/evidence/engine-tools-source.tar.gz" HEAD
+      - name: Compile extended FFmpeg stage 60
+        shell: bash
+        run: |
+          cd upstream/build-scripts/dl-scripts
+          time bash 60-build-ffmpeg.sh 2>&1 | tee "$GITHUB_WORKSPACE/evidence/build.log"
+          ndk="../android-ndk-r30/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+          test -f "$ndk"
+          cp "$ndk" ../out/ffmpeg/arm64-v8a/
+          cp ../android-ndk-r30/source.properties "$GITHUB_WORKSPACE/evidence/ndk-source.properties"
+          if [ -f ../android-ndk-r30/NOTICE ]; then cp ../android-ndk-r30/NOTICE "$GITHUB_WORKSPACE/evidence/ndk-NOTICE.txt"; fi
+          if [ -f ../android-ndk-r30/NOTICE.toolchain ]; then cp ../android-ndk-r30/NOTICE.toolchain "$GITHUB_WORKSPACE/evidence/ndk-NOTICE.toolchain.txt"; fi
+          cfg="$(find ../build/ffmpeg-android-maker/sources/ffmpeg -path '*/ffbuild/config.mak' -print -quit)"
+          for feature in GPL VERSION3 LIBZIMG ZSCALE_FILTER TONEMAP_FILTER LIBX265 LIBX264 LIBMP3LAME MEDIACODEC HTTPS_PROTOCOL; do
+            grep -x "CONFIG_$feature=yes" "$cfg" | tee -a "$GITHUB_WORKSPACE/evidence/features.txt"
+          done
+          if grep -q '^CONFIG_NONFREE=yes' "$cfg"; then exit 1; fi
+          echo 'CONFIG_NONFREE disabled' >> "$GITHUB_WORKSPACE/evidence/features.txt"
+      - name: Capture source and configuration evidence
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p evidence
+          cp upstream/build-scripts/out/build-provenance.env evidence/ 2>/dev/null || true
+          for repo in upstream/build-scripts/termux-packages upstream/build-scripts/build/ffmpeg-android-maker; do
+            if [ -d "$repo/.git" ]; then
+              name="$(basename "$repo")"
+              git -C "$repo" rev-parse HEAD > "evidence/$name.commit"
+              git -C "$repo" diff --binary HEAD > "evidence/$name.patch"
+              if [ "$name" = ffmpeg-android-maker ]; then
+                git -C "$repo" archive --format=tar.gz -o "$GITHUB_WORKSPACE/evidence/$name-source.tar.gz" HEAD
+                tar -C "$repo" -czf evidence/effective-maker-scripts.tar.gz scripts ffmpeg-android-maker.sh
+                if [ -d "$repo/sources/ffmpeg" ]; then
+                  find "$repo/sources/ffmpeg" -name configure -type f -print0 | tar --null -T - -czf evidence/effective-ffmpeg-configure.tar.gz
+                fi
+                find "$repo/sources" -path '*/source/CMakeLists.txt' -o -path '*/mbedtls*/CMakeLists.txt' | head -20 > evidence/modified-source-paths.txt
+                find "$repo" -type f \( -name 'config.log' -o -name 'config.mak' -o -name 'config.h' -o -name 'CMakeCache.txt' \) -print0 | tar --null -T - -czf evidence/configuration.tar.gz
+                find "$repo" -type f \( -name '*.tar.gz' -o -name '*.tar.xz' -o -name '*.tar.bz2' -o -name '*.tgz' -o -name '*.zip' \) -print0 | xargs -0 -r sha256sum > evidence/downloaded-source-hashes.txt
+              fi
+            fi
+          done
+          df -h > evidence/disk-after.txt
+      - name: Check ARM64 ELF and 16 KiB alignment
+        shell: bash
+        run: |
+          dir=upstream/build-scripts/out/ffmpeg/arm64-v8a
+          test -f "$dir/libffmpeg.so"
+          test -f "$dir/libffprobe.so"
+          python3 - "$dir" <<'PY' | tee evidence/elf-check.txt
+          import pathlib, struct, sys
+          root = pathlib.Path(sys.argv[1])
+          count = 0
+          errors = []
+          for path in sorted(root.iterdir()):
+              if not path.is_file() or path.is_symlink():
+                  continue
+              with path.open("rb") as f:
+                  header = f.read(64)
+                  if header[:4] != b"\x7fELF":
+                      continue
+                  count += 1
+                  if header[4:6] != b"\x02\x01" or struct.unpack_from("<H", header, 18)[0] != 183:
+                      errors.append(f"{path.name}: not little-endian AArch64 ELF64")
+                      continue
+                  phoff = struct.unpack_from("<Q", header, 32)[0]
+                  entsize, num = struct.unpack_from("<HH", header, 54)
+                  for i in range(num):
+                      f.seek(phoff + i * entsize)
+                      p_type, _, offset, vaddr, _, _, _, align = struct.unpack("<IIQQQQQQ", f.read(56))
+                      if p_type == 1 and (align < 16384 or (offset-vaddr) % 16384):
+                          errors.append(f"{path.name}: PT_LOAD #{i}, align={align:#x}")
+                  print(path.name)
+          print(f"ELF files: {count}; issues: {len(errors)}")
+          for error in errors:
+              print(error)
+          if errors or not count:
+              sys.exit(1)
+          PY
+          for f in "$dir"/*; do
+            if [ -f "$f" ] && [ ! -L "$f" ]; then
+              echo "=== $(basename "$f") ==="
+              readelf -dW "$f"
+            fi
+          done > evidence/elf-dependencies.txt
+          (cd "$dir" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > evidence/SHA256SUMS.txt
+          tar -C "$dir" -czf evidence/ffmpeg-arm64-v8a.tar.gz .
+          sha256sum evidence/ffmpeg-arm64-v8a.tar.gz > evidence/archive-sha256.txt
+      - name: Upload build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: extended-arm64-engine
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
