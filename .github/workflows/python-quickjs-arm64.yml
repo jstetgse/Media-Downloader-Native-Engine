@@ -1,0 +1,115 @@
+name: ARM64 Python and QuickJS runtime
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      ABIS: arm64-v8a
+      UPSTREAM_SHA: ba0ca5e71bdfc5664311aeb0df11a9e70f7c53c2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: engine-tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hussain-najeb/youtubedl-android-next
+          ref: ba0ca5e71bdfc5664311aeb0df11a9e70f7c53c2
+          path: upstream
+          persist-credentials: false
+      - name: Prepare Linux runner
+        shell: bash
+        run: |
+          mkdir -p evidence runtime
+          echo "$UPSTREAM_SHA" > evidence/upstream-sha.txt
+          df -h > evidence/disk-before.txt
+          sudo apt-get update
+          sudo apt-get install -y git python3 python3-pip python3-venv python-is-python3 python3-setuptools cmake ninja-build build-essential binutils curl coreutils dpkg-dev patchelf meson nasm file zip unzip tar xz-utils pkg-config autoconf automake autogen autopoint libtool libtool-bin gettext perl jq patch lld bison flex gawk gperf lzip lrzip lzop lz4 zstd locales gnupg libglib2.0-dev libltdl-dev texinfo help2man ed libssl-dev libffi-dev libncurses-dev libreadline-dev libsqlite3-dev libbz2-dev liblzma-dev
+          sudo mkdir -p /data/data/com.termux/files/usr
+          sudo chown -R "$(id -un):$(id -gn)" /data/data/com.termux
+          dpkg-query -W > evidence/host-packages.txt
+          git -C upstream archive --format=tar.gz -o "$GITHUB_WORKSPACE/evidence/upstream-source.tar.gz" HEAD build-scripts
+          git -C engine-tools archive --format=tar.gz -o "$GITHUB_WORKSPACE/evidence/engine-tools-source.tar.gz" HEAD
+      - name: Prepare pinned toolchain
+        shell: bash
+        run: |
+          cd upstream/build-scripts/dl-scripts
+          bash 00-setup-toolchains.sh 2>&1 | tee "$GITHUB_WORKSPACE/evidence/setup.log"
+      - name: Build QuickJS-NG
+        shell: bash
+        run: |
+          cd upstream/build-scripts/dl-scripts
+          bash 70-build-quickjs.sh 2>&1 | tee "$GITHUB_WORKSPACE/evidence/70-build-quickjs.log"
+          cp ../out/quickjs/arm64-v8a/libqjs-cli.so "$GITHUB_WORKSPACE/runtime/"
+          cp ../build/quickjs-build-arm64-v8a/CMakeCache.txt "$GITHUB_WORKSPACE/evidence/quickjs-CMakeCache.txt"
+      - name: Build Python and native extensions
+        shell: bash
+        run: |
+          bash engine-tools/scripts/build-python-runtime.sh
+          cp upstream/build-scripts/out/python/arm64-v8a/* runtime/
+      - name: Capture build provenance and actual source files
+        if: always()
+        shell: bash
+        run: |
+          bash engine-tools/scripts/capture-python-evidence.sh
+      - name: Inspect every ELF, including Python archive
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p runtime-check
+          for a in runtime/*.tar.xz.so; do
+            [ -f "$a" ] || continue
+            tar -xJf "$a" -C runtime-check
+          done
+          python3 - <<'PY' | tee evidence/elf-check.txt
+          import hashlib, pathlib, struct, subprocess
+          paths = [p for root in ('runtime','runtime-check') for p in pathlib.Path(root).rglob('*') if p.is_file() and not p.is_symlink()]
+          with open('evidence/elf-inventory.tsv','w') as out:
+              out.write('path\tsha256\tsize\tmin_load_align\tneeded\n')
+              count=0
+              errors=[]
+              for p in sorted(paths):
+                  with p.open('rb') as f:
+                      h=f.read(64)
+                      if h[:4]!=b'\x7fELF': continue
+                      count+=1
+                      if h[4:6]!=b'\x02\x01' or struct.unpack_from('<H',h,18)[0]!=183:
+                          errors.append(f'{p}: wrong architecture')
+                          continue
+                      off=struct.unpack_from('<Q',h,32)[0]
+                      entsize,num=struct.unpack_from('<HH',h,54)
+                      aligns=[]
+                      for i in range(num):
+                          f.seek(off+i*entsize)
+                          pt,_,offset,addr,_,_,_,align=struct.unpack('<IIQQQQQQ',f.read(56))
+                          if pt==1:
+                              aligns.append(align)
+                              if align<16384 or (offset-addr)%16384: errors.append(f'{p}: PT_LOAD {i}, {align:#x}')
+                  needed=subprocess.check_output(['readelf','-dW',str(p)],text=True)
+                  libs=[l.split('[')[-1].split(']')[0] for l in needed.splitlines() if '(NEEDED)' in l]
+                  out.write(f'{p}\t{hashlib.sha256(p.read_bytes()).hexdigest()}\t{p.stat().st_size}\t{min(aligns,default=0)}\t{",".join(libs)}\n')
+              print(f'ELF files: {count}; issues: {len(errors)}')
+              for error in errors: print(error)
+              if errors or not count: raise SystemExit(1)
+          PY
+          (cd runtime && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) > evidence/runtime-SHA256SUMS.txt
+      - name: Upload runtime
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-quickjs-arm64-runtime
+          path: runtime/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Upload provenance
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-quickjs-build-evidence
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: error
