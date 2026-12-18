@@ -1,0 +1,47 @@
+name: Android ARM64 queue launcher
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ABIS: arm64-v8a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: engine-tools
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hussain-najeb/youtubedl-android-next
+          ref: ba0ca5e71bdfc5664311aeb0df11a9e70f7c53c2
+          path: upstream
+          persist-credentials: false
+      - name: Prepare pinned NDK
+        shell: bash
+        run: |
+          mkdir -p launcher-evidence
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build binutils patchelf jq patch lld
+          sudo mkdir -p /data/data/com.termux/files/usr
+          sudo chown -R "$(id -un):$(id -gn)" /data
+          cd upstream/build-scripts/dl-scripts
+          bash 00-setup-toolchains.sh 2>&1 | tee "$GITHUB_WORKSPACE/launcher-evidence/setup.log"
+      - name: Compile bounded graceful cancellation launcher
+        shell: bash
+        run: |
+          llvm=upstream/build-scripts/android-ndk-r30/toolchains/llvm/prebuilt/linux-x86_64/bin
+          "$llvm/aarch64-linux-android29-clang" -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 engine-tools/scripts/queue_exec.c -o launcher-evidence/libqueueexec.so
+          "$llvm/llvm-readelf" -lW -dW launcher-evidence/libqueueexec.so > launcher-evidence/elf.txt
+          cp engine-tools/scripts/queue_exec.c launcher-evidence/
+          cp upstream/build-scripts/out/build-provenance.env launcher-evidence/
+          (cd launcher-evidence && sha256sum libqueueexec.so queue_exec.c > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: queue-launcher-arm64
+          path: launcher-evidence/
+          retention-days: 7
