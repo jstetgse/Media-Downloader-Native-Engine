@@ -30,7 +30,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y git python3 python3-pip python3-venv python-is-python3 python3-setuptools cmake ninja-build build-essential binutils curl coreutils dpkg-dev patchelf meson nasm file zip unzip tar xz-utils pkg-config autoconf automake autogen autopoint libtool libtool-bin gettext perl jq patch lld bison flex gawk gperf lzip lrzip lzop lz4 zstd locales gnupg libglib2.0-dev libltdl-dev texinfo help2man ed libssl-dev libffi-dev libncurses-dev libreadline-dev libsqlite3-dev libbz2-dev liblzma-dev
           sudo mkdir -p /data/data/com.termux/files/usr
-          sudo chown -R "$(id -un):$(id -gn)" /data/data/com.termux
+          sudo chown -R "$(id -un):$(id -gn)" /data
           dpkg-query -W > evidence/host-packages.txt
           git -C upstream archive --format=tar.gz -o "$GITHUB_WORKSPACE/evidence/upstream-source.tar.gz" HEAD build-scripts
           git -C engine-tools archive --format=tar.gz -o "$GITHUB_WORKSPACE/evidence/engine-tools-source.tar.gz" HEAD
